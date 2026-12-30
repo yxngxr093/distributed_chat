@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.connection_manager import ConnectionManager
 from app.core.logger import logger
+from app.core.metrics import metrics
 from app.core.redis_manager import RedisManager
 from app.models.database import AsyncSessionLocal, Message, Room
 from app.services.auth_service import validate_token
@@ -133,6 +134,7 @@ async def create_room(
             )
 
     await redis_manager.publish_room_created(room_name)
+    metrics.rooms_created += 1
     logger.info(f"Room '{room_name}' created by {auth_result['username']}")
     return {"success": True, "room": room_name}
 
@@ -159,6 +161,7 @@ async def _authenticate_websocket(websocket: WebSocket) -> str | None:
     token = payload.get("token", "")
     result = await validate_token(token)
     if not result["success"]:
+        metrics.auth_failures += 1
         await websocket.send_text(json.dumps({"type": "error", "message": result["error"]}))
         await websocket.close(code=WS_AUTH_CLOSE_CODE)
         return None
@@ -254,6 +257,18 @@ async def websocket_endpoint(websocket: WebSocket):
 
             if message_type == "switch_room":
                 new_room = message.get("room")
+                if isinstance(new_room, str) and new_room not in manager.get_rooms_for_socket(websocket):
+                    # Handle race where client switches into a newly created room before
+                    # this replica processes the Redis control channel message.
+                    async with AsyncSessionLocal() as session:
+                        db_room = (
+                            await session.execute(select(Room).where(Room.name == new_room))
+                        ).scalar_one_or_none()
+                    if db_room is not None:
+                        await redis_manager.subscribe_to_room(new_room)
+                        manager.add_room_to_local_sockets(new_room)
+                        await redis_manager.add_user_to_room(new_room, username)
+
                 if new_room in manager.get_rooms_for_socket(websocket):
                     await manager.send_to_socket(
                         {"type": "room_switched", "room": new_room},
@@ -309,6 +324,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     window_seconds=RATE_LIMIT_WINDOW_SECONDS,
                 )
                 if not allowed:
+                    metrics.rate_limit_hits += 1
                     logger.warning(f"Rate limit exceeded for user {username}")
                     await manager.send_to_socket(
                         {"type": "error", "message": "Rate limit exceeded. Please slow down."},
@@ -336,6 +352,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     text,
                     client_ts=client_ts,
                 )
+                metrics.messages_sent += 1
 
             elif message_type == "typing":
                 target_room = message.get("room")

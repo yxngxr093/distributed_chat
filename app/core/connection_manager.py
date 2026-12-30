@@ -3,6 +3,7 @@ from typing import Dict, Set
 from fastapi import WebSocket
 
 from app.core.logger import logger
+from app.core.metrics import metrics
 from app.core.redis_manager import RedisManager
 
 
@@ -26,6 +27,7 @@ class ConnectionManager:
         first_local_socket = username not in self.active_connections
         self.active_connections.setdefault(username, set()).add(websocket)
         self.socket_rooms[websocket] = list(rooms)
+        metrics.ws_connects += 1
 
         if first_local_socket:
             for room in rooms:
@@ -43,6 +45,7 @@ class ConnectionManager:
             return
 
         sockets.discard(websocket)
+        metrics.ws_disconnects += 1
         if sockets:
             # User still has another open tab connected to this replica
             return
@@ -76,6 +79,7 @@ class ConnectionManager:
     async def broadcast_to_local_users_in_room(self, message_data: dict, room: str) -> None:
         message_str = json.dumps(message_data)
         stale: list[tuple[WebSocket, str]] = []
+        delivered = 0
 
         # Inline loop outperforms asyncio.gather here by avoiding per-socket Task
         # allocation overhead across thousands of fast local fan-out frames.
@@ -84,12 +88,15 @@ class ConnectionManager:
                 if room in self.socket_rooms.get(ws, []):
                     try:
                         await ws.send_text(message_str)
+                        delivered += 1
                     except Exception as exc:
                         logger.debug(f"Detected stale socket for {username}: {exc}")
                         stale.append((ws, username))
 
         for ws, username in stale:
             await self.disconnect(ws, username)
+
+        metrics.messages_broadcast += delivered
 
     def get_rooms_for_socket(self, websocket: WebSocket) -> list[str]:
         return self.socket_rooms.get(websocket, [])

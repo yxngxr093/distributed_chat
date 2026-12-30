@@ -3,6 +3,7 @@ from fastapi import APIRouter, Header, HTTPException, status
 from pydantic import BaseModel
 
 from app.core.logger import logger
+from app.core.metrics import metrics
 from app.services.auth_service import login, logout, register
 
 router = APIRouter()
@@ -41,6 +42,7 @@ async def login_endpoint(req: LoginRequest):
     if result["success"]:
         logger.info(f"User logged in: {result['username']}")
         return result
+    metrics.auth_failures += 1
     logger.warning(f"Failed login attempt for username: {req.username}")
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,

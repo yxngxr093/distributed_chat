@@ -50,7 +50,7 @@ This document reconciles the original roadmap (`rdmap_ocr.txt`) with the actual 
 - [x] Added `tests/test_app.py`, `loadtest/loadtest.py`, and rewrote `README.md` with a Mermaid architecture diagram.
 
 ### Completed & Verified Live (Docker Desktop + Ephemeral Pytest Container)
-- [x] **Run the test suite:** `pytest -v` passed **7/7** (added [pytest.ini](file:///f:/ik/prj/distributed_chat/pytest.ini)).
+- [x] **Run the test suite:** `pytest -v` passed **8/8** (added [pytest.ini](file:///f:/ik/prj/distributed_chat/pytest.ini)).
 - [x] **Verify Postgres persistence live:**
   - `/health` returned `{"status":"ok","database":"online","redis":"online"}`.
   - `DATABASE_URL` uses `postgresql+asyncpg://...`, no `./chat.db` volume mount exists.
@@ -68,6 +68,7 @@ This document reconciles the original roadmap (`rdmap_ocr.txt`) with the actual 
   - `Authorization: Bearer <token>` logout invalidated session tokens immediately.
   - Stopping `chat_app-3` left `/health` returning `200 OK`; restarted replica returned to `healthy`.
 - [x] **Dynamic room creation across replicas:** Implemented `POST /rooms` (Bearer auth, validation, `IntegrityError` -> `409`), Redis `chat:__control__` pub/sub channel so all replicas subscribe and broadcast `room_created` live, and a "+ Room" form in [chat.html](file:///f:/ik/prj/distributed_chat/static/chat.html). Verified live across 2 connected WebSocket clients + `pytest`.
+- [x] **Production hardening & CI:** Added per-replica `/metrics` ([metrics.py](file:///f:/ik/prj/distributed_chat/app/core/metrics.py)), DB-fallback race fix for switching into newly created rooms, non-root `appuser` in [Dockerfile](file:///f:/ik/prj/distributed_chat/Dockerfile), executable bit on [ec2-setup.sh](file:///f:/ik/prj/distributed_chat/deploy/ec2-setup.sh), and GitHub Actions CI ([ci.yml](file:///f:/ik/prj/distributed_chat/.github/workflows/ci.yml)).
 - [x] **AWS EC2 bootstrap script added:** [deploy/ec2-setup.sh](file:///f:/ik/prj/distributed_chat/deploy/ec2-setup.sh).
 
 ### Remaining Manual Steps (Require Your Accounts)
@@ -82,7 +83,7 @@ This document reconciles the original roadmap (`rdmap_ocr.txt`) with the actual 
 
 **Ready now (local Docker verified + benchmarked):**
 - Built a horizontally scalable real-time chat system with **FastAPI WebSockets**, **Redis Pub/Sub**, **PostgreSQL (`asyncpg`)**, and **Traefik v3** dynamic load balancing across 3 container replicas.
-- Implemented cross-replica presence, dynamic room creation synced via a Redis control channel (`chat:__control__`), atomic Redis fixed-window rate limiting, `bcrypt` auth with expiring SHA-256-hashed sessions, first-message WebSocket auth, and automated pytest coverage (7/7 passing).
+- Implemented cross-replica presence, dynamic room creation synced via a Redis control channel (`chat:__control__`), atomic Redis fixed-window rate limiting, `bcrypt` auth with expiring SHA-256-hashed sessions, first-message WebSocket auth, per-replica `/metrics`, non-root Docker image, GitHub Actions CI, and pytest coverage (8/8 passing).
 - Benchmarked 1 vs. 3 replicas with 50 concurrent WebSocket clients (25,000 fan-out deliveries): **3 replicas cut p50 delivery latency 5.7× (3,531 ms → 617 ms) and p95 latency 2.4× (4,292 ms → 1,781 ms) with 0% error rate.**
 
 **After AWS deployment is live:**

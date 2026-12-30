@@ -318,3 +318,25 @@ def test_dynamic_room_creation(isolated_env):
             assert switched, "Expected to switch into newly created room"
 
         assert "DevOps" in client.get("/rooms").json()["rooms"]
+
+
+def test_metrics_endpoint_and_nonroot_dockerfile(isolated_env):
+    root = Path(__file__).resolve().parent.parent
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    assert "USER appuser" in dockerfile, "Dockerfile should run as non-root user"
+
+    with TestClient(app) as client:
+        resp = client.get("/metrics")
+        assert resp.status_code == 200
+        data = resp.json()
+        for key in (
+            "replica_id",
+            "uptime_seconds",
+            "active_local_users",
+            "active_local_sockets",
+            "messages_sent_total",
+            "rate_limit_hits_total",
+            "auth_failures_total",
+            "rooms_created_total",
+        ):
+            assert key in data

@@ -9,6 +9,7 @@ import uvicorn
 
 from app.api.routers import auth, chat
 from app.core.logger import logger
+from app.core.metrics import metrics
 from app.models.database import AsyncSessionLocal, Room, init_db
 
 
@@ -80,6 +81,14 @@ async def health_check():
         raise HTTPException(status_code=503, detail="Redis is offline")
 
     return status_info
+
+
+@app.get("/metrics")
+async def get_metrics():
+    return metrics.snapshot(
+        active_local_users=len(chat.manager.active_connections),
+        active_local_sockets=len(chat.manager.socket_rooms),
+    )
 
 
 @app.get("/login.html")
