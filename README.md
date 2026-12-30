@@ -22,10 +22,10 @@ flowchart LR
 ```
 
 ### How It Works
-- **REST Auth (`app/api/routers/auth.py`):** `/register`, `/login`, and `/logout` handle accounts using `bcrypt` password hashing (offloaded via `asyncio.to_thread`). Session tokens are generated with `secrets.token_urlsafe(32)`, stored as **SHA-256 hashes** in PostgreSQL with an expiry (`TOKEN_TTL_HOURS`, default 24h), and invalidated on logout.
+- **REST Auth (`app/api/routers/auth.py`):** `/register`, `/login`, and `/logout` handle accounts using `bcrypt` password hashing (offloaded via `asyncio.to_thread`) with IP-based Redis rate limiting (`429` + `Retry-After`). Session tokens are generated with `secrets.token_urlsafe(32)`, stored as **SHA-256 hashes** in PostgreSQL with an expiry (`TOKEN_TTL_HOURS`, default 24h), purged on startup if expired, and invalidated on logout.
 - **First-Message WebSocket Auth (`app/api/routers/chat.py`):** Clients open `/ws` without tokens in the query string (keeping tokens out of proxy/server logs) and send `{"type": "auth", "token": "..."}` as the first frame. Invalid or expired tokens close with code `4001`.
 - **Cross-Replica Fan-Out (`app/core/redis_manager.py`):** Each FastAPI replica subscribes to Redis Pub/Sub channels (`chat:<room>`) plus a control channel (`chat:__control__`). When a user sends a message, the receiving replica persists it to PostgreSQL and publishes it to Redis so every replica broadcasts it to its local WebSocket clients. When a user creates a room via `POST /rooms` (Bearer-authenticated), all replicas receive `room_created` on `chat:__control__`, subscribe to the new room channel, and push the update live to connected clients.
-- **Presence, Rate Limiting & Observability:** Online users per room are tracked in Redis sets (`room:<room>:users`), per-user message rate limiting uses a shared Redis fixed-window counter (`ratelimit:chat:<username>`), and each replica exposes `/health` (Postgres + Redis) and `/metrics` (replica ID, uptime, active sockets, message/rate-limit/auth counters).
+- **Presence, Pagination & Observability:** Multi-tab/multi-replica online presence is refcounted in Redis (`user:<username>:connections`) and tracked per room (`room:<room>:users`). Chat history uses a composite `(room, id)` index and cursor pagination (`GET /rooms/{room}/messages?before_id=&limit=`) with UTC timestamps. Per-user message rate limiting uses a shared Redis fixed-window counter (`ratelimit:chat:<username>`), and each replica exposes `/health` (Postgres + Redis) and `/metrics` (replica ID, uptime, active sockets, message/rate-limit/auth counters).
 - **Load Balancing & CI:** Traefik discovers healthy non-root `chat_app` replicas via Docker labels and routes HTTP/WebSocket traffic across them. GitHub Actions CI ([ci.yml](.github/workflows/ci.yml)) runs `pytest`, validates both Compose configs, and builds the Docker image on every push and PR.
 
 ## Tech Stack
@@ -33,7 +33,7 @@ flowchart LR
 - **Messaging & State:** Redis 7 (Pub/Sub, presence sets, rate limiting)
 - **Database:** PostgreSQL 15 (with SQLite + `aiosqlite` fallback for local tests)
 - **Reverse Proxy:** Traefik v3 (Docker provider, Let's Encrypt ACME in `docker-compose.prod.yml`)
-- **Frontend:** Vanilla HTML/CSS/JS (no `innerHTML` on user-controlled data)
+- **Frontend:** Vanilla HTML/CSS/JS (no `innerHTML` on user-controlled data, inline auth errors, connection status pill, exponential backoff reconnect with jitter, local timestamps, and "Load older messages")
 
 ## Quick Start (Local Docker)
 
@@ -75,6 +75,7 @@ Tests run against an isolated temporary SQLite database and an in-memory fake Re
 - Multi-tab connection management and stale socket cleanup
 - Recent message history ordering (newest 50 messages, chronological)
 - Dynamic room creation (`POST /rooms` auth, validation, duplicate `409`, live `room_created` broadcast, and switching into the new room)
+- Auth endpoint rate limiting (`429` + `Retry-After`), distributed multi-replica presence refcounting, cursor-based message pagination with timestamps, and inline error pages
 - Static regression checks (`chat.html` free of `innerHTML` and `?token=` URLs)
 
 ## Load Testing (1 vs 3 Replicas)

@@ -1,12 +1,17 @@
+import os
 from typing import Optional
-from fastapi import APIRouter, Header, HTTPException, status
+from fastapi import APIRouter, Header, HTTPException, Request, status
 from pydantic import BaseModel
 
+from app.api.routers import chat as chat_router
 from app.core.logger import logger
 from app.core.metrics import metrics
 from app.services.auth_service import login, logout, register
 
 router = APIRouter()
+
+AUTH_RATE_LIMIT_REQUESTS = int(os.getenv("AUTH_RATE_LIMIT_REQUESTS", "20"))
+AUTH_RATE_LIMIT_WINDOW_SECONDS = int(os.getenv("AUTH_RATE_LIMIT_WINDOW_SECONDS", "60"))
 
 
 class RegisterRequest(BaseModel):
@@ -23,8 +28,34 @@ class LogoutRequest(BaseModel):
     token: Optional[str] = None
 
 
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+async def _enforce_auth_rate_limit(request: Request, action: str) -> None:
+    ip = _client_ip(request)
+    allowed = await chat_router.redis_manager.check_rate_limit(
+        f"{action}:{ip}",
+        limit=AUTH_RATE_LIMIT_REQUESTS,
+        window_seconds=AUTH_RATE_LIMIT_WINDOW_SECONDS,
+        prefix="ratelimit:auth",
+    )
+    if not allowed:
+        metrics.rate_limit_hits += 1
+        logger.warning(f"Auth rate limit exceeded for {action} from {ip}")
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many authentication attempts. Please try again shortly.",
+            headers={"Retry-After": str(AUTH_RATE_LIMIT_WINDOW_SECONDS)},
+        )
+
+
 @router.post("/register")
-async def register_endpoint(req: RegisterRequest):
+async def register_endpoint(req: RegisterRequest, request: Request):
+    await _enforce_auth_rate_limit(request, "register")
     result = await register(req.username, req.password)
     if result["success"]:
         logger.info(f"New user registered: {result['username']}")
@@ -37,7 +68,8 @@ async def register_endpoint(req: RegisterRequest):
 
 
 @router.post("/login")
-async def login_endpoint(req: LoginRequest):
+async def login_endpoint(req: LoginRequest, request: Request):
+    await _enforce_auth_rate_limit(request, "login")
     result = await login(req.username, req.password)
     if result["success"]:
         logger.info(f"User logged in: {result['username']}")

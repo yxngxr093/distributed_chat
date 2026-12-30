@@ -59,27 +59,29 @@ async def redis_listener() -> None:
             await asyncio.sleep(1)
 
 
+def _format_message(msg: Message) -> dict:
+    return {
+        "type": "chat",
+        "id": msg.id,
+        "username": msg.username,
+        "text": msg.text,
+        "room": msg.room,
+        "timestamp": msg.timestamp.isoformat() + "Z" if msg.timestamp else None,
+    }
+
+
 async def send_history(websocket: WebSocket, username: str, room: str) -> None:
     async with AsyncSessionLocal() as session:
         result = await session.execute(
             select(Message)
             .where(Message.room == room)
-            .order_by(Message.timestamp.desc(), Message.id.desc())
+            .order_by(Message.id.desc())
             .limit(50)
         )
         messages = list(reversed(result.scalars().all()))
 
     for msg in messages:
-        ok = await manager.send_to_socket(
-            {
-                "type": "chat",
-                "username": msg.username,
-                "text": msg.text,
-                "room": msg.room,
-            },
-            websocket,
-            username,
-        )
+        ok = await manager.send_to_socket(_format_message(msg), websocket, username)
         if not ok:
             return
 
@@ -90,6 +92,48 @@ async def get_rooms():
         result = await session.execute(select(Room).order_by(Room.id.asc()))
         rooms = result.scalars().all()
         return {"rooms": [r.name for r in rooms]}
+
+
+@router.get("/rooms/{room}/messages")
+async def get_room_messages(
+    room: str,
+    before_id: Optional[int] = None,
+    limit: int = 50,
+    authorization: Optional[str] = Header(default=None),
+):
+    token = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+
+    auth_result = await validate_token(token)
+    if not auth_result["success"]:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=auth_result["error"],
+        )
+
+    safe_limit = max(1, min(limit, 100))
+    async with AsyncSessionLocal() as session:
+        room_exists = (
+            await session.execute(select(Room).where(Room.name == room))
+        ).scalar_one_or_none()
+        if not room_exists:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Room not found")
+
+        query = select(Message).where(Message.room == room)
+        if before_id is not None:
+            query = query.where(Message.id < before_id)
+        query = query.order_by(Message.id.desc()).limit(safe_limit + 1)
+
+        rows = list((await session.execute(query)).scalars().all())
+
+    has_more = len(rows) > safe_limit
+    page = list(reversed(rows[:safe_limit]))
+    return {
+        "room": room,
+        "messages": [_format_message(m) for m in page],
+        "has_more": has_more,
+    }
 
 
 @router.post("/rooms", status_code=status.HTTP_201_CREATED)
@@ -341,6 +385,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     )
                     session.add(new_message)
                     await session.commit()
+                    await session.refresh(new_message)
 
                 client_ts = message.get("client_ts")
                 if not isinstance(client_ts, (int, float)):
@@ -351,6 +396,8 @@ async def websocket_endpoint(websocket: WebSocket):
                     username,
                     text,
                     client_ts=client_ts,
+                    message_id=new_message.id,
+                    timestamp=new_message.timestamp.isoformat() + "Z" if new_message.timestamp else None,
                 )
                 metrics.messages_sent += 1
 

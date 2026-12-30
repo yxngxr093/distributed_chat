@@ -24,12 +24,17 @@ class ConnectionManager:
     ) -> None:
         if accept:
             await websocket.accept()
-        first_local_socket = username not in self.active_connections
         self.active_connections.setdefault(username, set()).add(websocket)
         self.socket_rooms[websocket] = list(rooms)
         metrics.ws_connects += 1
 
-        if first_local_socket:
+        try:
+            global_count = await self.redis.increment_user_connections(username)
+        except Exception as exc:
+            logger.warning(f"Failed to increment Redis connection count for {username}: {exc}")
+            global_count = 1
+
+        if global_count == 1:
             for room in rooms:
                 try:
                     await self.redis.add_user_to_room(room, username)
@@ -46,17 +51,22 @@ class ConnectionManager:
 
         sockets.discard(websocket)
         metrics.ws_disconnects += 1
-        if sockets:
-            # User still has another open tab connected to this replica
-            return
+        if not sockets:
+            del self.active_connections[username]
 
-        del self.active_connections[username]
-        for room in rooms:
-            try:
-                await self.redis.remove_user_from_room(room, username)
-                await self.redis.publish_presence(room, username, "offline")
-            except Exception as exc:
-                logger.warning(f"Failed to clean Redis presence for {username} in {room}: {exc}")
+        try:
+            remaining = await self.redis.decrement_user_connections(username)
+        except Exception as exc:
+            logger.warning(f"Failed to decrement Redis connection count for {username}: {exc}")
+            remaining = 0 if not sockets else 1
+
+        if remaining == 0:
+            for room in rooms:
+                try:
+                    await self.redis.remove_user_from_room(room, username)
+                    await self.redis.publish_presence(room, username, "offline")
+                except Exception as exc:
+                    logger.warning(f"Failed to clean Redis presence for {username} in {room}: {exc}")
 
     async def send_to_socket(self, message_data: dict, websocket: WebSocket, username: str) -> bool:
         try:

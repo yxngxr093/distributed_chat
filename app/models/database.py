@@ -1,6 +1,6 @@
 import datetime
 import os
-from sqlalchemy import Column, DateTime, Integer, String, inspect
+from sqlalchemy import Column, DateTime, Index, Integer, String, delete, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
@@ -25,6 +25,7 @@ def utcnow() -> datetime.datetime:
 
 class Message(Base):
     __tablename__ = "messages"
+    __table_args__ = (Index("ix_messages_room_id", "room", "id"),)
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     username = Column(String, nullable=False)
@@ -69,8 +70,21 @@ def _sync_init_and_migrate(sync_conn) -> None:
         if "token_hash" not in cols or "expires_at" not in cols:
             Session.__table__.drop(sync_conn, checkfirst=True)
     Base.metadata.create_all(sync_conn)
+    if inspector.has_table("messages"):
+        existing_indexes = {idx["name"] for idx in inspector.get_indexes("messages")}
+        if "ix_messages_room_id" not in existing_indexes:
+            sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_messages_room_id ON messages (room, id)"))
 
 
 async def init_db() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(_sync_init_and_migrate)
+
+
+async def cleanup_expired_sessions() -> int:
+    async with AsyncSessionLocal() as session:
+        result = await session.execute(
+            delete(Session).where(Session.expires_at <= utcnow())
+        )
+        await session.commit()
+        return result.rowcount or 0

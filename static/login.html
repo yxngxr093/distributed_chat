@@ -9,6 +9,7 @@
 <body>
     <div class="auth-container">
         <h2>Welcome Back</h2>
+        <div id="auth-error" class="auth-error" role="alert"></div>
         <form id="loginForm">
             <div class="input-group">
                 <input type="text" id="username" placeholder="Username" required autocomplete="username">
@@ -24,9 +25,22 @@
     </div>
 
     <script>
+        function showError(msg) {
+            const box = document.getElementById('auth-error');
+            box.textContent = msg;
+            box.classList.add('visible');
+        }
+
+        function clearError() {
+            const box = document.getElementById('auth-error');
+            box.textContent = '';
+            box.classList.remove('visible');
+        }
+
         document.getElementById('loginForm').addEventListener('submit', async (e) => {
             e.preventDefault();
-            const usernameInput = document.getElementById('username').value;
+            clearError();
+            const usernameInput = document.getElementById('username').value.trim();
             const passwordInput = document.getElementById('password').value;
             const btn = e.target.querySelector('button');
             const originalText = btn.textContent;
@@ -42,16 +56,16 @@
 
                 const data = await response.json();
 
-                if (response.ok && data.success){
+                if (response.ok && data.success) {
                     localStorage.setItem('chat_token', data.token);
                     localStorage.setItem('chat_username', data.username);
                     window.location.href = '/chat.html';
                 } else {
-                    alert('Login failed: ' + (data.detail || data.error || "Unknown error"));
+                    showError(data.detail || data.error || 'Login failed. Please check your credentials.');
                 }
             } catch (error) {
                 console.error('Error:', error);
-                alert('An error occurred. Please try again.');
+                showError('Unable to reach server. Please try again.');
             } finally {
                 btn.textContent = originalText;
                 btn.disabled = false;

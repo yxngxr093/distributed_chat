@@ -30,6 +30,7 @@ class FakeRedisManager:
 
     def __init__(self):
         self.room_users: dict[str, set[str]] = {}
+        self.user_connections: dict[str, int] = {}
         self.published: list[dict] = []
         self.rate_counts: dict[str, int] = {}
         self.subscribed_rooms: list[str] = []
@@ -37,8 +38,20 @@ class FakeRedisManager:
     async def ping(self) -> bool:
         return True
 
-    async def publish_message(self, room: str, username: str, text: str, client_ts=None) -> None:
+    async def publish_message(
+        self,
+        room: str,
+        username: str,
+        text: str,
+        client_ts=None,
+        message_id=None,
+        timestamp=None,
+    ) -> None:
         payload = {"type": "chat", "username": username, "text": text, "room": room}
+        if message_id is not None:
+            payload["id"] = message_id
+        if timestamp is not None:
+            payload["timestamp"] = timestamp
         if client_ts is not None:
             payload["client_ts"] = client_ts
         self.published.append(payload)
@@ -67,6 +80,18 @@ class FakeRedisManager:
             await asyncio.sleep(3600)
             yield {}
 
+    async def increment_user_connections(self, username: str) -> int:
+        self.user_connections[username] = self.user_connections.get(username, 0) + 1
+        return self.user_connections[username]
+
+    async def decrement_user_connections(self, username: str) -> int:
+        count = self.user_connections.get(username, 0) - 1
+        if count <= 0:
+            self.user_connections.pop(username, None)
+            return 0
+        self.user_connections[username] = count
+        return count
+
     async def add_user_to_room(self, room: str, username: str) -> None:
         self.room_users.setdefault(room, set()).add(username)
 
@@ -76,9 +101,16 @@ class FakeRedisManager:
     async def get_users_in_room(self, room: str) -> list[str]:
         return sorted(self.room_users.get(room, set()))
 
-    async def check_rate_limit(self, username: str, limit: int = 10, window_seconds: int = 5) -> bool:
-        self.rate_counts[username] = self.rate_counts.get(username, 0) + 1
-        return self.rate_counts[username] <= limit
+    async def check_rate_limit(
+        self,
+        identifier: str,
+        limit: int = 10,
+        window_seconds: int = 5,
+        prefix: str = "ratelimit:chat",
+    ) -> bool:
+        key = f"{prefix}:{identifier}"
+        self.rate_counts[key] = self.rate_counts.get(key, 0) + 1
+        return self.rate_counts[key] <= limit
 
     async def close(self) -> None:
         pass
@@ -340,3 +372,76 @@ def test_metrics_endpoint_and_nonroot_dockerfile(isolated_env):
             "rooms_created_total",
         ):
             assert key in data
+
+
+def test_auth_rate_limiting_and_inline_error_pages(isolated_env, monkeypatch):
+    from app.api.routers import auth as auth_router
+
+    monkeypatch.setattr(auth_router, "AUTH_RATE_LIMIT_REQUESTS", 2)
+
+    root = Path(__file__).resolve().parent.parent
+    for page in ("login.html", "register.html"):
+        html = (root / "static" / page).read_text(encoding="utf-8")
+        assert "alert(" not in html, f"{page} should use inline errors instead of alert()"
+
+    with TestClient(app) as client:
+        assert client.post("/login", json={"username": "nobody", "password": "wrong"}).status_code == 401
+        assert client.post("/login", json={"username": "nobody", "password": "wrong"}).status_code == 401
+        throttled = client.post("/login", json={"username": "nobody", "password": "wrong"})
+        assert throttled.status_code == 429
+        assert "Retry-After" in throttled.headers
+
+
+@pytest.mark.asyncio
+async def test_distributed_multi_replica_presence_counting():
+    shared_redis = FakeRedisManager()
+    replica_a = ConnectionManager(shared_redis)
+    replica_b = ConnectionManager(shared_redis)
+    ws_a = AsyncMock()
+    ws_b = AsyncMock()
+
+    await replica_a.connect(ws_a, "dana", ["General"])
+    await replica_b.connect(ws_b, "dana", ["General"])
+    assert shared_redis.user_connections["dana"] == 2
+    assert "dana" in shared_redis.room_users["General"]
+
+    # Closing Tab 1 on replica A must NOT mark dana offline while Tab 2 lives on replica B
+    await replica_a.disconnect(ws_a, "dana")
+    assert shared_redis.user_connections["dana"] == 1
+    assert "dana" in shared_redis.room_users["General"]
+
+    # Closing last tab on replica B marks dana offline globally
+    await replica_b.disconnect(ws_b, "dana")
+    assert "dana" not in shared_redis.user_connections
+    assert "dana" not in shared_redis.room_users["General"]
+
+
+@pytest.mark.asyncio
+async def test_message_cursor_pagination_and_timestamps(isolated_env):
+    session_local, _ = isolated_env
+    async with session_local() as session:
+        for i in range(12):
+            session.add(database.Message(username="alice", text=f"m-{i}", room="General"))
+        await session.commit()
+
+    with TestClient(app) as client:
+        assert client.get("/rooms/General/messages").status_code == 401
+        reg = client.post("/register", json={"username": "pager1", "password": "password123"})
+        headers = {"Authorization": f"Bearer {reg.json()['token']}"}
+
+        assert client.get("/rooms/NoSuchRoom/messages", headers=headers).status_code == 404
+
+        page1 = client.get("/rooms/General/messages?limit=5", headers=headers).json()
+        assert [m["text"] for m in page1["messages"]] == ["m-7", "m-8", "m-9", "m-10", "m-11"]
+        assert page1["has_more"] is True
+        assert all(m["timestamp"] and m["timestamp"].endswith("Z") for m in page1["messages"])
+
+        oldest_id = page1["messages"][0]["id"]
+        page2 = client.get(f"/rooms/General/messages?before_id={oldest_id}&limit=5", headers=headers).json()
+        assert [m["text"] for m in page2["messages"]] == ["m-2", "m-3", "m-4", "m-5", "m-6"]
+        assert page2["has_more"] is True
+
+        oldest_id_2 = page2["messages"][0]["id"]
+        page3 = client.get(f"/rooms/General/messages?before_id={oldest_id_2}&limit=5", headers=headers).json()
+        assert [m["text"] for m in page3["messages"]] == ["m-0", "m-1"]
+        assert page3["has_more"] is False

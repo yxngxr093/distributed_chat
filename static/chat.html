@@ -42,6 +42,7 @@
         <main class="chat-main">
             <div class="chat-header">
                 <h2 id="current-room">General</h2>
+                <span id="connection-status" class="connection-status">Connecting...</span>
             </div>
 
             <div id="messages" class="messages-container"></div>
@@ -60,6 +61,8 @@
     <script>
         (function () {
             const WS_AUTH_CLOSE_CODE = 4001;
+            const BASE_RECONNECT_MS = 1000;
+            const MAX_RECONNECT_MS = 30000;
 
             let ws = null;
             let currentRoom = "General";
@@ -68,6 +71,10 @@
             let typingTimeouts = {};
             let unreadCounts = {};
             let authFailed = false;
+            let reconnectAttempt = 0;
+            let reconnectTimer = null;
+            let oldestMessageId = null;
+            let loadMoreBtn = null;
 
             const token = localStorage.getItem('chat_token');
             const username = localStorage.getItem('chat_username');
@@ -81,10 +88,98 @@
                 document.getElementById('display-username').textContent = username;
             }
 
+            function setConnectionStatus(label, stateClass) {
+                const el = document.getElementById("connection-status");
+                if (!el) return;
+                el.textContent = label;
+                el.className = `connection-status ${stateClass || ""}`.trim();
+            }
+
             function redirectToLogin() {
                 localStorage.removeItem('chat_token');
                 localStorage.removeItem('chat_username');
                 window.location.href = "/login.html";
+            }
+
+            function formatTime(isoTs) {
+                if (!isoTs) return "";
+                const parsed = new Date(isoTs);
+                if (Number.isNaN(parsed.getTime())) return "";
+                return parsed.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            }
+
+            function ensureLoadMoreButton() {
+                const messagesDiv = document.getElementById("messages");
+                if (loadMoreBtn && loadMoreBtn.parentElement === messagesDiv) {
+                    return loadMoreBtn;
+                }
+                loadMoreBtn = document.createElement("button");
+                loadMoreBtn.type = "button";
+                loadMoreBtn.className = "load-more-btn";
+                loadMoreBtn.textContent = "Load older messages";
+                loadMoreBtn.onclick = loadOlderMessages;
+                messagesDiv.prepend(loadMoreBtn);
+                return loadMoreBtn;
+            }
+
+            async function loadOlderMessages() {
+                if (!oldestMessageId || !loadMoreBtn) return;
+                const messagesDiv = document.getElementById("messages");
+                const prevHeight = messagesDiv.scrollHeight;
+                loadMoreBtn.disabled = true;
+                loadMoreBtn.textContent = "Loading...";
+
+                try {
+                    const url = `/rooms/${encodeURIComponent(currentRoom)}/messages?before_id=${encodeURIComponent(oldestMessageId)}&limit=50`;
+                    const response = await fetch(url, {
+                        headers: { 'Authorization': `Bearer ${token}` }
+                    });
+                    if (response.status === 401) {
+                        authFailed = true;
+                        redirectToLogin();
+                        return;
+                    }
+                    if (!response.ok) {
+                        loadMoreBtn.textContent = "Load older messages";
+                        loadMoreBtn.disabled = false;
+                        return;
+                    }
+                    const data = await response.json();
+                    const older = data.messages || [];
+                    if (older.length > 0) {
+                        const fragment = document.createDocumentFragment();
+                        older.forEach(msg => {
+                            const isMe = msg.username === username;
+                            fragment.appendChild(buildMessageElement(msg.username, msg.text, isMe, msg.timestamp));
+                        });
+                        loadMoreBtn.after(fragment);
+                        oldestMessageId = older[0].id || oldestMessageId;
+                        messagesDiv.scrollTop = messagesDiv.scrollHeight - prevHeight;
+                    }
+                    if (!data.has_more || older.length === 0) {
+                        loadMoreBtn.remove();
+                        loadMoreBtn = null;
+                    } else {
+                        loadMoreBtn.textContent = "Load older messages";
+                        loadMoreBtn.disabled = false;
+                    }
+                } catch (e) {
+                    loadMoreBtn.textContent = "Load older messages";
+                    loadMoreBtn.disabled = false;
+                }
+            }
+
+            function scheduleReconnect() {
+                if (authFailed || reconnectTimer) return;
+                const expDelay = Math.min(MAX_RECONNECT_MS, BASE_RECONNECT_MS * Math.pow(2, reconnectAttempt));
+                const jitter = Math.floor(Math.random() * 500);
+                const delayMs = expDelay + jitter;
+                reconnectAttempt += 1;
+                setConnectionStatus(`Reconnecting in ${Math.round(delayMs / 1000)}s...`, "reconnecting");
+                reconnectTimer = setTimeout(() => {
+                    reconnectTimer = null;
+                    connectWebSocket();
+                }, delayMs);
             }
 
             function connectWebSocket() {
@@ -95,6 +190,7 @@
 
                 const host = window.location.host;
                 const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+                setConnectionStatus("Connecting...", "reconnecting");
 
                 // Authenticate via first message instead of query string so tokens stay out of URLs/logs.
                 ws = new WebSocket(`${protocol}//${host}/ws`);
@@ -109,6 +205,8 @@
 
                         switch (data.type) {
                             case "auth_ok":
+                                reconnectAttempt = 0;
+                                setConnectionStatus("Connected", "connected");
                                 document.getElementById("chat-section").style.display = "flex";
                                 break;
 
@@ -127,6 +225,8 @@
                             case "room_switched":
                                 currentRoom = data.room;
                                 unreadCounts[currentRoom] = 0;
+                                oldestMessageId = null;
+                                loadMoreBtn = null;
                                 document.getElementById("current-room").textContent = currentRoom;
                                 document.getElementById("messageInput").placeholder = `Message #${currentRoom}...`;
                                 document.getElementById("messages").replaceChildren();
@@ -150,7 +250,7 @@
                             case "chat":
                                 if (data.room === currentRoom) {
                                     const isMe = data.username === username;
-                                    addMessage(data.username, data.text, isMe);
+                                    addMessage(data.username, data.text, isMe, data.timestamp, data.id);
                                     clearTyping(data.username);
                                 } else {
                                     unreadCounts[data.room] = (unreadCounts[data.room] || 0) + 1;
@@ -185,8 +285,7 @@
                         redirectToLogin();
                         return;
                     }
-                    console.log("Disconnected. Retrying...");
-                    setTimeout(connectWebSocket, 3000);
+                    scheduleReconnect();
                 };
             }
 
@@ -196,14 +295,21 @@
                 }
             }
 
-            function addMessage(sender, text, isMe) {
-                const messagesDiv = document.getElementById("messages");
+            function buildMessageElement(sender, text, isMe, timestamp) {
                 const msgDiv = document.createElement("div");
                 msgDiv.className = `message ${isMe ? 'own' : ''}`;
 
                 const senderDiv = document.createElement("div");
                 senderDiv.className = "message-sender";
-                senderDiv.textContent = sender;
+                senderDiv.appendChild(document.createTextNode(sender));
+
+                const timeText = formatTime(timestamp);
+                if (timeText) {
+                    const timeSpan = document.createElement("span");
+                    timeSpan.className = "message-time";
+                    timeSpan.textContent = timeText;
+                    senderDiv.appendChild(timeSpan);
+                }
 
                 const bubbleDiv = document.createElement("div");
                 bubbleDiv.className = "message-bubble";
@@ -211,8 +317,19 @@
 
                 msgDiv.appendChild(senderDiv);
                 msgDiv.appendChild(bubbleDiv);
+                return msgDiv;
+            }
 
-                messagesDiv.appendChild(msgDiv);
+            function addMessage(sender, text, isMe, timestamp, messageId) {
+                const messagesDiv = document.getElementById("messages");
+                if (typeof messageId === "number" && (oldestMessageId === null || messageId < oldestMessageId)) {
+                    oldestMessageId = messageId;
+                }
+                if (oldestMessageId !== null && messagesDiv.querySelectorAll(".message").length >= 49) {
+                    ensureLoadMoreButton();
+                }
+
+                messagesDiv.appendChild(buildMessageElement(sender, text, isMe, timestamp));
                 messagesDiv.scrollTop = messagesDiv.scrollHeight;
             }
 
@@ -387,6 +504,10 @@
                 } catch (e) { }
 
                 authFailed = true;
+                if (reconnectTimer) {
+                    clearTimeout(reconnectTimer);
+                    reconnectTimer = null;
+                }
                 redirectToLogin();
             };
 

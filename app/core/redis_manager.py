@@ -23,6 +23,8 @@ class RedisManager:
         username: str,
         text: str,
         client_ts: float | int | None = None,
+        message_id: int | None = None,
+        timestamp: str | None = None,
     ) -> None:
         channel = f"chat:{room}"
         message_data = {
@@ -31,6 +33,10 @@ class RedisManager:
             "text": text,
             "room": room,
         }
+        if message_id is not None:
+            message_data["id"] = message_id
+        if timestamp is not None:
+            message_data["timestamp"] = timestamp
         if client_ts is not None:
             message_data["client_ts"] = client_ts
         await self.redis_client.publish(channel, json.dumps(message_data))
@@ -65,7 +71,18 @@ class RedisManager:
                 except (TypeError, json.JSONDecodeError) as exc:
                     logger.warning(f"Skipping malformed Redis message: {exc}")
 
-    # Global Presence Management
+    # Global Presence Management (multi-tab, multi-replica safe)
+    async def increment_user_connections(self, username: str) -> int:
+        return int(await self.redis_client.incr(f"user:{username}:connections"))
+
+    async def decrement_user_connections(self, username: str) -> int:
+        key = f"user:{username}:connections"
+        count = int(await self.redis_client.decr(key))
+        if count <= 0:
+            await self.redis_client.delete(key)
+            return 0
+        return count
+
     async def add_user_to_room(self, room: str, username: str) -> None:
         await self.redis_client.sadd(f"room:{room}:users", username)
 
@@ -78,11 +95,12 @@ class RedisManager:
     # Fixed-window rate limiter shared across all replicas
     async def check_rate_limit(
         self,
-        username: str,
+        identifier: str,
         limit: int = 10,
         window_seconds: int = 5,
+        prefix: str = "ratelimit:chat",
     ) -> bool:
-        key = f"ratelimit:chat:{username}"
+        key = f"{prefix}:{identifier}"
         pipe = self.redis_client.pipeline()
         pipe.incr(key)
         pipe.expire(key, window_seconds, nx=True)

@@ -10,13 +10,14 @@ import uvicorn
 from app.api.routers import auth, chat
 from app.core.logger import logger
 from app.core.metrics import metrics
-from app.models.database import AsyncSessionLocal, Room, init_db
+from app.models.database import AsyncSessionLocal, Room, cleanup_expired_sessions, init_db
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
-    logger.info("Database initialized")
+    purged = await cleanup_expired_sessions()
+    logger.info(f"Database initialized (purged {purged} expired sessions)")
 
     async with AsyncSessionLocal() as session:
         result = await session.execute(select(Room))

@@ -9,12 +9,13 @@
 <body>
     <div class="auth-container">
         <h2>Create an Account</h2>
+        <div id="auth-error" class="auth-error" role="alert"></div>
         <form id="registerForm">
             <div class="input-group">
-                <input type="text" id="username" placeholder="Username" required autocomplete="username">
+                <input type="text" id="username" placeholder="Username (3-32 chars, a-z 0-9 _ -)" minlength="3" maxlength="32" required autocomplete="username">
             </div>
             <div class="input-group">
-                <input type="password" id="password" placeholder="Password" required autocomplete="new-password">
+                <input type="password" id="password" placeholder="Password (min 6 chars)" minlength="6" maxlength="72" required autocomplete="new-password">
             </div>
             <button type="submit">Create Account</button>
         </form>
@@ -24,9 +25,22 @@
     </div>
 
     <script>
+        function showError(msg) {
+            const box = document.getElementById('auth-error');
+            box.textContent = msg;
+            box.classList.add('visible');
+        }
+
+        function clearError() {
+            const box = document.getElementById('auth-error');
+            box.textContent = '';
+            box.classList.remove('visible');
+        }
+
         document.getElementById('registerForm').addEventListener('submit', async (e) => {
             e.preventDefault();
-            const usernameInput = document.getElementById('username').value;
+            clearError();
+            const usernameInput = document.getElementById('username').value.trim();
             const passwordInput = document.getElementById('password').value;
             const btn = e.target.querySelector('button');
             const originalText = btn.textContent;
@@ -42,16 +56,16 @@
 
                 const data = await response.json();
 
-                if (response.ok && data.success){
+                if (response.ok && data.success) {
                     localStorage.setItem('chat_token', data.token);
                     localStorage.setItem('chat_username', data.username);
                     window.location.href = '/chat.html';
                 } else {
-                    alert('Registration failed: ' + (data.detail || data.error || "Unknown error"));
+                    showError(data.detail || data.error || 'Registration failed.');
                 }
             } catch (error) {
                 console.error('Error:', error);
-                alert('An error occurred. Please try again.');
+                showError('Unable to reach server. Please try again.');
             } finally {
                 btn.textContent = originalText;
                 btn.disabled = false;
