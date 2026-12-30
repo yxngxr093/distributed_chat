@@ -2,9 +2,17 @@ venv/
 .venv/
 .git/
 .gitignore
+.env
 __pycache__/
 *.pyc
 chat.db
+backup/
+tests/
+loadtest/
+distributed_chat.zip
+rdmap.pdf
+rdmap_ocr.txt
 Dockerfile
 .dockerignore
 docker-compose.yml
+docker-compose.prod.yml

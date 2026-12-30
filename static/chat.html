@@ -1,215 +1,420 @@
 <!DOCTYPE html>
-<html>
-<head>
-    <title>Discord-Style Chat</title>
-    <style>
-        body { font-family: Arial; margin: 20px; }
-        #rooms-section { 
-            border: 1px solid #ccc; 
-            padding: 10px; 
-            margin-bottom: 10px;
-            background: #f5f5f5;
-        }
-        .room-btn {
-            margin: 5px;
-            padding: 8px 15px;
-            cursor: pointer;
-        }
-        .room-btn.active {
-            background: #007bff;
-            color: white;
-            font-weight: bold;
-        }
-        #messages {
-            border: 1px solid #ccc;
-            padding: 10px;
-            height: 300px;
-            overflow-y: scroll;
-            margin-bottom: 10px;
-        }
-    </style>
-</head>
-<body>
-    <div id="chat-section" style="display:none;">
-        <h3>Welcome, <span id="display-username">User</span></h3>
+<html lang="en">
 
-        <div id="rooms-section">
-            <strong>Current Room: <span id="current-room">General</span></strong>
-            <div id="room-list"></div>
-        </div>
-        
-        <div id="messages"></div>
-        
-        <div style="margin-top: 10px;">
-            <input type="text" id="messageInput" placeholder="Type a message..." style="width: 70%;">
-            <button onclick="sendMessage()">Send</button>
-            <button onclick="logout()" style="float: right; color: red;">Logout</button>
-        </div>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Distributed Chat</title>
+    <link rel="stylesheet" href="/static/index.css">
+</head>
+
+<body>
+    <div id="chat-section" class="chat-layout" style="display:none;">
+        <aside class="sidebar">
+            <div class="sidebar-header">
+                <h3>Stateless Chat</h3>
+            </div>
+
+            <div class="sidebar-content">
+                <div class="sidebar-section">
+                    <h4>Channels</h4>
+                    <div id="room-list"></div>
+                    <form id="create-room-form" class="create-room-form">
+                        <input type="text" id="newRoomInput" placeholder="New room..." maxlength="32" autocomplete="off">
+                        <button type="submit" title="Create room">+</button>
+                    </form>
+                </div>
+                <div class="sidebar-section">
+                    <h4>Online Users</h4>
+                    <div id="user-list"></div>
+                </div>
+            </div>
+
+            <div class="sidebar-footer">
+                <div class="user-profile">
+                    <div class="online-indicator"></div>
+                    <span id="display-username">User</span>
+                </div>
+                <button onclick="logout()" class="logout-btn">Logout</button>
+            </div>
+        </aside>
+
+        <main class="chat-main">
+            <div class="chat-header">
+                <h2 id="current-room">General</h2>
+            </div>
+
+            <div id="messages" class="messages-container"></div>
+
+            <div id="typing-indicator" class="typing-indicator"></div>
+
+            <div class="chat-input-container">
+                <div class="chat-input-wrapper">
+                    <input type="text" id="messageInput" placeholder="Message #General..." maxlength="500" autocomplete="off">
+                    <button onclick="sendMessage()">Send</button>
+                </div>
+            </div>
+        </main>
     </div>
 
     <script>
-
         (function () {
+            const WS_AUTH_CLOSE_CODE = 4001;
+
             let ws = null;
             let currentRoom = "General";
             let availableRooms = [];
-        
-            // 1. GET TOKEN IMMEDIATELY
+            let onlineUsers = [];
+            let typingTimeouts = {};
+            let unreadCounts = {};
+            let authFailed = false;
+
             const token = localStorage.getItem('chat_token');
             const username = localStorage.getItem('chat_username');
 
-            // 2. SECURITY CHECK
             if (!token) {
-                alert("You must log in first!");
                 window.location.href = "/login.html";
+                return;
             }
 
-            // Display username in the UI
             if (username) {
                 document.getElementById('display-username').textContent = username;
             }
 
+            function redirectToLogin() {
+                localStorage.removeItem('chat_token');
+                localStorage.removeItem('chat_username');
+                window.location.href = "/login.html";
+            }
+
             function connectWebSocket() {
+                if (authFailed) return;
                 if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) {
                     return;
                 }
 
                 const host = window.location.host;
                 const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-                
-                // 3. PASS TOKEN IN URL
-                ws = new WebSocket(`${protocol}//${host}/ws?token=${token}`);
-                
-                ws.onopen = function(event) {
-                    console.log("Connected to WebSocket");
-                    // Show the chat UI now that we are connected
-                    document.getElementById("chat-section").style.display = "block";
+
+                // Authenticate via first message instead of query string so tokens stay out of URLs/logs.
+                ws = new WebSocket(`${protocol}//${host}/ws`);
+
+                ws.onopen = function () {
+                    safeSend({ type: "auth", token: token });
                 };
-        
-                ws.onmessage = function(event) {
+
+                ws.onmessage = function (event) {
                     try {
                         const data = JSON.parse(event.data);
-                        
+
                         switch (data.type) {
+                            case "auth_ok":
+                                document.getElementById("chat-section").style.display = "flex";
+                                break;
+
                             case "room_list":
                                 availableRooms = data.rooms;
                                 displayRoomList();
                                 break;
-                        
-                            case "room_switched":
-                                currentRoom = data.room;
-                                document.getElementById("current-room").textContent = currentRoom;
-                                document.getElementById("messages").innerHTML = ""; // Clear old messages
-                                addMessage(`<em>Switched to room: ${currentRoom}</em>`);
-                                updateRoomButtons();
-                                break;
-                        
-                            case "error":
-                                alert(`Error: ${data.message}`);
-                                break;
-                    
-                            case "chat":
-                                const isMe = data.username === username;
-                                const sender = isMe ? "You" : data.username;
-                                const style = isMe ? "color: blue;" : "color: black;";
-                                addMessage(`<span style="${style}"><b>${sender}</b>: ${data.text}</span>`);
+
+                            case "room_created":
+                                if (data.room && !availableRooms.includes(data.room)) {
+                                    availableRooms.push(data.room);
+                                    displayRoomList();
+                                }
                                 break;
 
-                            default:
-                                console.warn("Unknown message type:", data.type);
+                            case "room_switched":
+                                currentRoom = data.room;
+                                unreadCounts[currentRoom] = 0;
+                                document.getElementById("current-room").textContent = currentRoom;
+                                document.getElementById("messageInput").placeholder = `Message #${currentRoom}...`;
+                                document.getElementById("messages").replaceChildren();
+                                document.getElementById("typing-indicator").replaceChildren();
+                                document.getElementById("typing-indicator").classList.remove("visible");
+                                typingTimeouts = {};
+                                displayRoomList();
+                                break;
+
+                            case "presence_list":
+                                if (data.room === currentRoom) {
+                                    onlineUsers = data.users;
+                                    displayUserList();
+                                }
+                                break;
+
+                            case "error":
+                                addSystemMessage(`Error: ${data.message}`);
+                                break;
+
+                            case "chat":
+                                if (data.room === currentRoom) {
+                                    const isMe = data.username === username;
+                                    addMessage(data.username, data.text, isMe);
+                                    clearTyping(data.username);
+                                } else {
+                                    unreadCounts[data.room] = (unreadCounts[data.room] || 0) + 1;
+                                    displayRoomList();
+                                }
+                                break;
+
+                            case "presence":
+                                if (data.status === "typing") {
+                                    if (data.room === currentRoom) handleTyping(data.username);
+                                } else if (data.status === "online") {
+                                    if (data.room === currentRoom && !onlineUsers.includes(data.username)) {
+                                        onlineUsers.push(data.username);
+                                        displayUserList();
+                                    }
+                                } else if (data.status === "offline") {
+                                    if (data.room === currentRoom) {
+                                        onlineUsers = onlineUsers.filter(u => u !== data.username);
+                                        displayUserList();
+                                    }
+                                }
+                                break;
                         }
                     } catch (e) {
                         console.error("Parse error", e);
-                        addMessage(event.data);
-                        
                     }
                 };
-        
-                ws.onclose = function(event) {
-                    if (event.code === 1008) {
-                        alert("Session expired or invalid. Please login again.");
-                        localStorage.removeItem('chat_token');
-                        window.location.href = "/login.html";
-                    } else {
-                        console.log("Disconnected. Retrying...");
-                        setTimeout(connectWebSocket, 3000);
+
+                ws.onclose = function (event) {
+                    if (event.code === WS_AUTH_CLOSE_CODE) {
+                        authFailed = true;
+                        redirectToLogin();
+                        return;
                     }
+                    console.log("Disconnected. Retrying...");
+                    setTimeout(connectWebSocket, 3000);
                 };
             }
 
             function safeSend(data) {
                 if (ws && ws.readyState === WebSocket.OPEN) {
                     ws.send(JSON.stringify(data));
-                } else {
-                    console.error("Connection not open.");
                 }
             }
-            
-            function addMessage(html) {
+
+            function addMessage(sender, text, isMe) {
                 const messagesDiv = document.getElementById("messages");
-                messagesDiv.innerHTML += `<div>${html}</div>`;
+                const msgDiv = document.createElement("div");
+                msgDiv.className = `message ${isMe ? 'own' : ''}`;
+
+                const senderDiv = document.createElement("div");
+                senderDiv.className = "message-sender";
+                senderDiv.textContent = sender;
+
+                const bubbleDiv = document.createElement("div");
+                bubbleDiv.className = "message-bubble";
+                bubbleDiv.textContent = text;
+
+                msgDiv.appendChild(senderDiv);
+                msgDiv.appendChild(bubbleDiv);
+
+                messagesDiv.appendChild(msgDiv);
                 messagesDiv.scrollTop = messagesDiv.scrollHeight;
             }
-        
+
+            function addSystemMessage(text) {
+                const messagesDiv = document.getElementById("messages");
+                const msgDiv = document.createElement("div");
+                msgDiv.className = "system-message";
+                msgDiv.textContent = text;
+                messagesDiv.appendChild(msgDiv);
+                messagesDiv.scrollTop = messagesDiv.scrollHeight;
+            }
+
             function displayRoomList() {
                 const roomListDiv = document.getElementById("room-list");
-                roomListDiv.innerHTML = ""; // Clear existing
-                
+                roomListDiv.replaceChildren();
+
                 availableRooms.forEach(room => {
-                    const btn = document.createElement("button");
-                    btn.textContent = room;
-                    btn.className = "room-btn";
+                    const btn = document.createElement("div");
+                    btn.className = "room-list-item";
                     if (room === currentRoom) btn.className += " active";
-                    
-                    btn.onclick = function() { switchRoom(room); };
-                    
+
+                    const nameSpan = document.createElement("span");
+                    nameSpan.textContent = `# ${room}`;
+                    btn.appendChild(nameSpan);
+
+                    if (unreadCounts[room] > 0 && room !== currentRoom) {
+                        const badge = document.createElement("div");
+                        badge.className = "unread-badge";
+                        badge.textContent = String(unreadCounts[room]);
+                        btn.appendChild(badge);
+                    }
+
+                    btn.onclick = function () { switchRoom(room); };
                     roomListDiv.appendChild(btn);
                 });
             }
-        
-            function updateRoomButtons() {
-                displayRoomList();
+
+            function displayUserList() {
+                const userListDiv = document.getElementById("user-list");
+                userListDiv.replaceChildren();
+
+                onlineUsers.forEach(user => {
+                    const div = document.createElement("div");
+                    div.className = "user-list-item";
+
+                    const indicator = document.createElement("div");
+                    indicator.className = "online-indicator";
+
+                    const span = document.createElement("span");
+                    span.textContent = user;
+
+                    div.appendChild(indicator);
+                    div.appendChild(span);
+                    userListDiv.appendChild(div);
+                });
+            }
+
+            function handleTyping(user) {
+                if (user === username) return;
+
+                if (typingTimeouts[user]) {
+                    clearTimeout(typingTimeouts[user]);
+                } else {
+                    updateTypingDisplay();
+                }
+
+                typingTimeouts[user] = setTimeout(() => {
+                    clearTyping(user);
+                }, 3000);
+            }
+
+            function clearTyping(user) {
+                if (typingTimeouts[user]) {
+                    clearTimeout(typingTimeouts[user]);
+                    delete typingTimeouts[user];
+                    updateTypingDisplay();
+                }
+            }
+
+            function updateTypingDisplay() {
+                const typingDiv = document.getElementById("typing-indicator");
+                const typists = Object.keys(typingTimeouts);
+
+                if (typists.length === 0) {
+                    typingDiv.classList.remove("visible");
+                    setTimeout(() => {
+                        if (Object.keys(typingTimeouts).length === 0) {
+                            typingDiv.replaceChildren();
+                        }
+                    }, 300);
+                    return;
+                }
+
+                typingDiv.classList.add("visible");
+                let text = "";
+                if (typists.length === 1) text = `${typists[0]} is typing`;
+                else if (typists.length === 2) text = `${typists[0]} and ${typists[1]} are typing`;
+                else text = "Several people are typing";
+
+                const dotsDiv = document.createElement("div");
+                dotsDiv.className = "typing-dots";
+                for (let i = 0; i < 3; i++) {
+                    dotsDiv.appendChild(document.createElement("span"));
+                }
+
+                typingDiv.replaceChildren(document.createTextNode(`${text} `), dotsDiv);
             }
 
             // --- Public Functions ---
 
-            window.sendMessage = function() {
+            window.sendMessage = function () {
                 const input = document.getElementById("messageInput");
-                if (!input.value) return;
-                
+                const text = input.value.trim();
+                if (!text) return;
+
                 safeSend({
                     type: "chat",
-                    text: input.value
+                    room: currentRoom,
+                    text: text
                 });
                 input.value = "";
             };
 
-            window.switchRoom = function(newRoom) {
+            window.switchRoom = function (newRoom) {
                 if (newRoom === currentRoom) return;
-                
+
                 safeSend({
                     type: "switch_room",
                     room: newRoom
                 });
             };
 
-            window.logout = function() {
-                localStorage.removeItem('chat_token');
-                localStorage.removeItem('chat_username');
-                window.location.href = '/login.html';
+            window.createRoom = async function (event) {
+                event.preventDefault();
+                const input = document.getElementById("newRoomInput");
+                const name = input.value.trim();
+                if (!name) return;
+
+                try {
+                    const response = await fetch('/rooms', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Authorization': `Bearer ${token}`
+                        },
+                        body: JSON.stringify({ name: name })
+                    });
+                    const data = await response.json();
+                    if (!response.ok) {
+                        addSystemMessage(`Error: ${data.detail || "Could not create room"}`);
+                        return;
+                    }
+                    input.value = "";
+                    if (!availableRooms.includes(data.room)) {
+                        availableRooms.push(data.room);
+                        displayRoomList();
+                    }
+                    window.switchRoom(data.room);
+                } catch (e) {
+                    addSystemMessage("Error: Failed to create room");
+                }
+            };
+
+            window.logout = async function () {
+                try {
+                    await fetch('/logout', {
+                        method: 'POST',
+                        headers: {
+                            'Authorization': `Bearer ${token}`
+                        }
+                    });
+                } catch (e) { }
+
+                authFailed = true;
+                redirectToLogin();
             };
 
             // Start
-            document.addEventListener('DOMContentLoaded', function() {
+            document.addEventListener('DOMContentLoaded', function () {
                 const msgInput = document.getElementById("messageInput");
                 if (msgInput) {
-                    msgInput.addEventListener("keypress", function(e) {
+                    msgInput.addEventListener("keypress", function (e) {
                         if (e.key === "Enter") window.sendMessage();
                     });
+
+                    let lastTypingTime = 0;
+                    msgInput.addEventListener("input", function () {
+                        const now = Date.now();
+                        if (now - lastTypingTime > 2000) {
+                            safeSend({ type: "typing", room: currentRoom });
+                            lastTypingTime = now;
+                        }
+                    });
+                }
+                const createRoomForm = document.getElementById("create-room-form");
+                if (createRoomForm) {
+                    createRoomForm.addEventListener("submit", window.createRoom);
                 }
                 connectWebSocket();
             });
         })();
     </script>
 </body>
+
 </html>
